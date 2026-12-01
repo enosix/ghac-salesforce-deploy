@@ -29,7 +29,7 @@ inputs:
       }
   github_token:
     description: 'Github access token'
-    required: true  
+    required: true
   api_version:
     description: 'API Version'
     required: false
@@ -74,9 +74,9 @@ runs:
       else
         sfdx_dir=$(find . -maxdepth 1 -name sfdx-project.json -exec dirname {} \; | head -n 1)
         echo "sfdx-project.json found in $sfdx_dir"
-        cd $sfdx_dir
+        cd "$sfdx_dir"
       fi
-      
+
       echo "$SF_JWT_KEY" > sf.key
       sf org login jwt --alias devhub --set-default-dev-hub --username "$SF_USERNAME" --client-id "$SF_CLIENT_ID" \
         --jwt-key-file sf.key --instance-url "$SF_INSTANCE_URL"
@@ -91,22 +91,21 @@ runs:
     shell: bash
     run: |
       echo "$SF_ORG_DEF" > sf-scratch-def.json
-      
+
       sf org create scratch \
         --target-dev-hub=devhub \
         --edition="$SF_EDITION" \
         --set-default --no-track-source \
         --definition-file=sf-scratch-def.json \
-        --duration-days=$SF_DURATION \
+        --duration-days="$SF_DURATION" \
         --alias="$SF_ORG_NAME" \
         --name="$SF_ORG_NAME" \
         --description="$SF_DESCRIPTION" \
-        ${{ inputs.api_version && format('--api-version={0}', inputs.api_version) || '' }} \
-        ${{ inputs.preview == 'true' && '--release=preview' || '' }}
-      
-      ORG_RESULT=$(sf org open --url-only --target-org="$SF_ORG_NAME" --json)
-      ORG_URL=$(echo $ORG_RESULT | jq -r '.result.url')
-      echo "url=$ORG_URL" >> $GITHUB_OUTPUT
+        ${SF_API_VERSION:+--api-version="$SF_API_VERSION"} \
+        ${SF_PREVIEW:+--release=preview}
+
+      ORG_URL=$(sf org open --url-only --target-org="$SF_ORG_NAME" --json | jq -r '.result.url')
+      echo "url=$ORG_URL" >> "$GITHUB_OUTPUT"
     env:
       SF_ORG_DEF: ${{ inputs.scratch_def }}
       SF_DURATION: ${{ inputs.duration_days }}
@@ -118,6 +117,8 @@ runs:
         SHA: ${{ github.sha }}
         ${{ inputs.packages }}
       SF_EDITION: ${{ inputs.edition }}
+      SF_API_VERSION: ${{ inputs.api_version }}
+      SF_PREVIEW: ${{ inputs.preview == 'true' && 'true' || '' }}
 
   - name: Install packages
     if: inputs.packages
@@ -126,10 +127,10 @@ runs:
       echo "$SF_PACKAGES" | tr ' ' '\n' | while read pkg; do
         if [ -n "$pkg" ]; then
           echo "Installing package $pkg"
-          result=$(sf package install --wait 10 --publish-wait 10 --package $pkg --no-prompt --json 2> >(tee /dev/stderr) | tee /dev/console)
+          result=$(sf package install --wait 10 --publish-wait 10 --package "$pkg" --no-prompt --json 2> >(tee /dev/stderr) | tee /dev/console)
           request_id=$(echo "$result" | jq -r '.result.Id')
           echo "Checking package install for $request_id..."
-          sf package install report --request-id $request_id
+          sf package install report --request-id "$request_id"
           echo "$result" | jq -e '.result.Status == "SUCCESS"'
         fi
       done
@@ -140,26 +141,32 @@ runs:
     if: inputs.post_deploy
     shell: pwsh
     run: |
-        $DebugPreference="Continue"
-        $InformationPreference="Continue"
-        $WarningPreference="Continue"
-        ${{ inputs.post_deploy }}
+      $DebugPreference="Continue"
+      $InformationPreference="Continue"
+      $WarningPreference="Continue"
+      $script = Join-Path $env:RUNNER_TEMP 'post-deploy.ps1'
+      Set-Content -Path $script -Value $env:POST_DEPLOY
+      . $script
+    env:
+      POST_DEPLOY: ${{ inputs.post_deploy }}
 
   - name: Add Comment
     if: github.event_name == 'pull_request'
-    uses: actions/github-script@v7
+    uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+    env:
+      ORG_URL: ${{ steps.create-scratch-org.outputs.url }}
     with:
       script: |
-        github.rest.issues.createComment({
+        await github.rest.issues.createComment({
           issue_number: context.issue.number,
           owner: context.repo.owner,
           repo: context.repo.repo,
-          body: '🟢 Scratch org created: [${{ steps.create-scratch-org.outputs.url }}](${{ steps.create-scratch-org.outputs.url }})'
+          body: `🟢 Scratch org created: [${process.env.ORG_URL}](${process.env.ORG_URL})`
         })
-        
+
   - name: Retry
     if: failure() && github.event_name != 'pull_request'
-    uses: actions/github-script@v7
+    uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
     with:
       github-token: ${{ inputs.github_token }}
       script: |
@@ -168,7 +175,7 @@ runs:
             repo: context.payload.repository.name,
             run_id: `${context.runId}`
           });
-          
+
           if (result.data.run_attempt < 3) {
              github.rest.actions.createWorkflowDispatch({
                 owner: 'enosix',
@@ -188,7 +195,7 @@ runs:
     shell: bash
     run: |
       sf org delete scratch \
-        --no-prompt 
-        --target-org $SF_ORG_NAME
+        --no-prompt \
+        --target-org "$SF_ORG_NAME"
     env:
       SF_ORG_NAME: ${{ inputs.org_name || github.event_name == 'pull_request' && format('{0}-pr-{1}', github.event.repository.name, github.event.pull_request.number) || format('{0}-{1}', github.event.repository.name, github.ref_name) }}

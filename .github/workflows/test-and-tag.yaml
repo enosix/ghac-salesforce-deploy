@@ -1,11 +1,15 @@
 name: Test and Tag
 on:
+  pull_request: {}
+  push:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       org_name:
-        description: 'Name of the scratch org'
-        required: true
-        default: 'ghac-salesforce-deploy'
+        description: 'Name of the scratch org. When set, the org is kept after the run.'
+        required: false
+        default: ''
       preview:
         description: 'Create a preview scratch org'
         required: false
@@ -16,30 +20,44 @@ on:
         required: false
         default: 1
         type: number
-      tag:
-        description: 'Tag Name'
-        default: 'none'
+      bump:
+        description: 'The type of semantic version increment to make'
+        required: true
+        default: 'patch'
         type: choice
         options:
-          - 'none'
-          - 'dev'
-          - 'stable'
+          - major
+          - minor
+          - patch
+          - none
+      dry_run:
+        description: 'If true, only calculate the new version and exit successfully.'
+        required: false
+        default: false
+        type: boolean
 
-permissions:
-  contents: write
-  packages: read
+permissions: {}
 
-env:
-  TEST_VERSION: 0.0.0.1-fake-test
-  OCTOPUS_PROJECT_ID: Projects-42
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test-and-tag:
+  test:
     runs-on: ubuntu-latest
-    container: salesforce/cli:latest-full
+    container: salesforce/cli:latest-full # zizmor: ignore[unpinned-images] the action targets the latest Salesforce CLI
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      # Dependabot and fork PRs get no secrets, so the scratch org test is skipped.
+      HAS_SECRETS: ${{ secrets.BW_ACCESS_TOKEN != '' }}
+      ORG_NAME: ${{ inputs.org_name || format('ghac-salesforce-deploy-{0}', github.run_id) }}
     steps:
       - name: Get Secrets
-        uses: bitwarden/sm-action@v2
+        if: env.HAS_SECRETS == 'true'
+        uses: bitwarden/sm-action@1238aae8fc64b212641190a9227c8a734ab1a793 # v3.0.1
         with:
           access_token: ${{ secrets.BW_ACCESS_TOKEN }}
           secrets: |
@@ -47,37 +65,44 @@ jobs:
             3a6973c0-9e07-4f6b-bf08-b1850115937c > SFDXSVCUSERNAME
             8c182d08-5dab-4216-b864-b185011568ba > SFDXSVCCLIENTID
             cb22a6b7-669b-46d2-9c83-b1850113953a > ACCESS_TOKEN_GITHUB
-      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Test Action
+        if: env.HAS_SECRETS == 'true'
         uses: ./
         with:
           jwt_key: ${{ env.SFDXSVCJWTKEY }}
           username: ${{ env.SFDXSVCUSERNAME }}
           client_id: ${{ env.SFDXSVCCLIENTID }}
-          duration_days: ${{ github.event.inputs.duration_days }}
-          preview: ${{ github.event.inputs.preview }}
-          org_name: ${{ github.event.inputs.org_name }}
+          duration_days: ${{ inputs.duration_days || 1 }}
+          preview: ${{ inputs.preview || false }}
+          org_name: ${{ env.ORG_NAME }}
           github_token: ${{ env.ACCESS_TOKEN_GITHUB }}
 
-      - name: Create tag
-        if: ${{ github.event.inputs.tag != 'none' }}
-        uses: actions/github-script@v7
+      - name: Delete test scratch org
+        if: always() && env.HAS_SECRETS == 'true' && !inputs.org_name
+        run: sf org delete scratch --no-prompt --target-org "$ORG_NAME" || true
+
+      - name: Skip notice
+        if: env.HAS_SECRETS != 'true'
+        run: echo "::warning::Secrets are unavailable for this run; the scratch org test was skipped."
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Generate Semantic Version
+        uses: enosix/github-action-generate-semver@0db52174578015a9471b9342427b97dc4e031cf2 # v5.0.0
         with:
-          script: |
-            try {
-              await github.rest.git.updateRef({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                ref: 'tags/${{ github.event.inputs.tag }}',
-                sha: context.sha,
-              })
-            } catch (err) {
-              console.log(err)
-            
-              await github.rest.git.createRef({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                ref: 'refs/tags/${{ github.event.inputs.tag }}',
-                sha: context.sha,
-              })
-            }
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          bump: ${{ github.event_name == 'pull_request' && 'none' || inputs.bump || 'patch' }}
+          prerelease_version: ${{ github.event_name == 'pull_request' && format('pr{0}', github.event.number) || '' }}
+          dry_run: ${{ github.event_name == 'pull_request' || inputs.dry_run == true }}
+          create_release: ${{ github.event_name != 'pull_request' }}
+          detect_bump: ${{ github.event_name == 'push' }}
